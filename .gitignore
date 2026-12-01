@@ -1,9 +1,7 @@
-/backups/account.txt
 /bin/server
 /server
 /main
 /tmp
-/backups/CodigoFuenteSistemaPasajes2017
 /backups
 # /docs
 #/consultas_mongo_db
@@ -21,8 +19,13 @@
 /tmp_build
 /tmp_rebuild
 /docs
-/consultas_mongo_db
+# /consultas_mongo_db
 /.dockerignore
 /Dockerfile
 /docker-compose.yml
 /seeder
+/uploads
+/web/static/img
+/node_modules
+/.git.backup
+/consultas_mongo_db

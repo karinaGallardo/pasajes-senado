@@ -1,23 +1,69 @@
-var currentDate = new Date().toISOString().slice(0, 10);
+// Vista materializada de personal vigente para Pasajes.
+// Compatible con MongoDB 3.6.
+//
+// Regla de negocio: cada persona tiene un solo vínculo vigente. Si existen un
+// ítem permanente y un eventual al mismo tiempo, gana el de fecha de inicio
+// efectiva más reciente. Para un eventual, una adenda aprobada y vigente
+// reemplaza la escala/cargo del contrato base. Un senador solo se publica como
+// senador si no tiene un vínculo laboral vigente.
+
+// Bolivia no tiene horario de verano; se usa su fecha local para contratos
+// almacenados como strings YYYY-MM-DD.
+var currentDate = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
+// Equivalente como Date a medianoche local (UTC-4) para contratos guardados como Date.
+var currentDateObj = new Date(currentDate + "T04:00:00.000Z");
+
+// Los campos de fecha pueden ser string "YYYY-MM-DD" o Date (futuro). Estas
+// comparaciones son seguras para ambos tipos: cada rama compara contra el valor
+// del mismo tipo. Si el campo no existe, $type devuelve "missing" y no casa.
+function lteFecha(field, strVal, dateVal) {
+  return {
+    $or: [
+      { $and: [{ $eq: [{ $type: field }, "string"] }, { $lte: [field, strVal] }] },
+      { $and: [{ $eq: [{ $type: field }, "date"] }, { $lte: [field, dateVal] }] },
+    ],
+  };
+}
+
+function gteFecha(field, strVal, dateVal) {
+  return {
+    $or: [
+      { $and: [{ $eq: [{ $type: field }, "string"] }, { $gte: [field, strVal] }] },
+      { $and: [{ $eq: [{ $type: field }, "date"] }, { $gte: [field, dateVal] }] },
+    ],
+  };
+}
+
+// Índices requeridos para resolver el vínculo vigente sin recorrer toda la
+// historia contractual por cada persona. createIndex es idempotente.
+db.getCollection("permanents").createIndex({ people: 1, active: 1, startDate: -1 });
+db.getCollection("eventuals").createIndex({ people: 1, state: 1, startDate: -1, endDate: 1 });
+db.getCollection("modifyings").createIndex({ mainContract: 1, state: 1, startDate: -1, endDate: 1 });
+db.getCollection("senadores").createIndex({ ci: 1, active: 1 });
+db.getCollection("senadores").createIndex({ suplente: 1, active: 1 });
 
 var pipeline = [
-  // 1. Funcionario Permanente Lookup
+  // 1. Ítem permanente vigente de la persona. Se consulta por permanents.people
+  // y no por peoples.permanent, que puede apuntar a un registro histórico.
   {
     $lookup: {
       from: "permanents",
-      let: { permId: "$permanent" },
+      let: { personId: "$_id" },
       pipeline: [
         {
           $match: {
             $expr: {
               $and: [
-                { $eq: ["$_id", "$$permId"] },
+                { $eq: ["$people", "$$personId"] },
                 { $eq: ["$active", true] },
                 { $eq: [{ $type: "$disconnection" }, "missing"] },
+                lteFecha("$startDate", currentDate, currentDateObj),
               ],
             },
           },
         },
+        { $sort: { startDate: -1, _id: -1 } },
+        { $limit: 1 },
         {
           $lookup: {
             from: "items",
@@ -29,36 +75,78 @@ var pipeline = [
         { $unwind: { path: "$item_data", preserveNullAndEmptyArrays: true } },
         {
           $project: {
-            active: 1,
-            disconnection: 1,
+            startDate: 1,
             "item_data.unit": 1,
             "item_data.denomination": 1,
-            "item_data.active": 1,
-            "item_data.dependence": 1,
-            "item_data.position": 1,
           },
         },
       ],
-      as: "funcionario_permanente",
+      as: "permanente_vigente",
     },
   },
-  // 2. Funcionario Eventual Lookup
+  { $addFields: { permanente_vigente: { $arrayElemAt: ["$permanente_vigente", 0] } } },
+
+  // 2. Contrato eventual vigente. Las adendas se buscan por mainContract:
+  // no se usa peoples.eventual, que solo puede conservar un contrato anterior.
   {
     $lookup: {
       from: "eventuals",
-      let: { eventId: "$eventual" },
+      let: { personId: "$_id" },
       pipeline: [
         {
           $match: {
             $expr: {
               $and: [
-                { $eq: ["$_id", "$$eventId"] },
+                { $eq: ["$people", "$$personId"] },
                 { $in: ["$state", ["APROBADO", "MODIFICADO"]] },
-                { $gte: ["$endDate", currentDate] },
+                lteFecha("$startDate", currentDate, currentDateObj),
               ],
             },
           },
         },
+        {
+          $lookup: {
+            from: "modifyings",
+            let: { contractId: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ["$mainContract", "$$contractId"] },
+                      { $eq: ["$state", "APROBADO"] },
+                      lteFecha("$startDate", currentDate, currentDateObj),
+                      gteFecha("$endDate", currentDate, currentDateObj),
+                    ],
+                  },
+                },
+              },
+              { $sort: { startDate: -1, _id: -1 } },
+              { $limit: 1 },
+              { $project: { startDate: 1, endDate: 1, scale: 1 } },
+            ],
+            as: "adenda_vigente",
+          },
+        },
+        { $addFields: { adenda_vigente: { $arrayElemAt: ["$adenda_vigente", 0] } } },
+        {
+          $match: {
+            $expr: {
+              $or: [
+                { $eq: [{ $type: "$adenda_vigente" }, "object"] },
+                gteFecha("$endDate", currentDate, currentDateObj),
+              ],
+            },
+          },
+        },
+        {
+          $addFields: {
+            fecha_inicio_efectiva: { $ifNull: ["$adenda_vigente.startDate", "$startDate"] },
+            escala_efectiva: { $ifNull: ["$adenda_vigente.scale", "$scale"] },
+          },
+        },
+        { $sort: { fecha_inicio_efectiva: -1, _id: -1 } },
+        { $limit: 1 },
         {
           $lookup: {
             from: "eventual_units",
@@ -71,7 +159,7 @@ var pipeline = [
         {
           $lookup: {
             from: "eventual_scales",
-            localField: "scale",
+            localField: "escala_efectiva",
             foreignField: "_id",
             as: "scale_data",
           },
@@ -79,69 +167,113 @@ var pipeline = [
         { $unwind: { path: "$scale_data", preserveNullAndEmptyArrays: true } },
         {
           $project: {
-            endDate: 1,
+            fecha_inicio_efectiva: 1,
             "unit_data.unit": 1,
-            "unit_data.name": 1,
-            "unit_data.description": 1,
-            "unit_data.management": 1,
             "scale_data.position": 1,
           },
         },
       ],
-      as: "funcionario_eventual",
+      as: "eventual_vigente",
     },
   },
-  // 3. Filtrar los que tienen algún contrato
-  {
-    $match: {
-      $or: [{ funcionario_permanente: { $ne: [] } }, { funcionario_eventual: { $ne: [] } }],
-    },
-  },
-  // 4. Aplanar campos de contrato
+  { $addFields: { eventual_vigente: { $arrayElemAt: ["$eventual_vigente", 0] } } },
+
+  // 3. Se elige un solo vínculo. En empate se prioriza el eventual, pues suele
+  // representar el cambio administrativo más reciente sobre un ítem previo.
   {
     $addFields: {
-      funcionario_permanente: { $arrayElemAt: ["$funcionario_permanente", 0] },
-      funcionario_eventual: { $arrayElemAt: ["$funcionario_eventual", 0] },
+      tipo_vinculo_vigente: {
+        $switch: {
+          branches: [
+            {
+              case: {
+                $and: [
+                  { $eq: [{ $type: "$eventual_vigente" }, "object"] },
+                  {
+                    $or: [
+                      {
+                        $and: [
+                          { $eq: [{ $type: "$eventual_vigente.fecha_inicio_efectiva" }, "string"] },
+                          { $eq: [{ $type: "$permanente_vigente.startDate" }, "string"] },
+                          { $gte: ["$eventual_vigente.fecha_inicio_efectiva", "$permanente_vigente.startDate"] },
+                        ],
+                      },
+                      {
+                        $and: [
+                          { $eq: [{ $type: "$eventual_vigente.fecha_inicio_efectiva" }, "date"] },
+                          { $eq: [{ $type: "$permanente_vigente.startDate" }, "date"] },
+                          { $gte: ["$eventual_vigente.fecha_inicio_efectiva", "$permanente_vigente.startDate"] },
+                        ],
+                      },
+                      {
+                        $and: [
+                          { $eq: [{ $type: "$eventual_vigente.fecha_inicio_efectiva" }, "date"] },
+                          { $ne: [{ $type: "$permanente_vigente.startDate" }, "date"] },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              then: "FUNCIONARIO_EVENTUAL",
+            },
+            {
+              case: { $eq: [{ $type: "$permanente_vigente" }, "object"] },
+              then: "FUNCIONARIO_PERMANENTE",
+            },
+          ],
+          default: null,
+        },
+      },
     },
   },
-  // 5. Lookup Senadores
+
+  // 4. Los datos senatoriales solo aplican si no hay vínculo laboral vigente.
   {
     $lookup: {
       from: "senadores",
-      localField: "ci",
-      foreignField: "ci",
-      as: "datos_senador",
-    },
-  },
-  {
-    $addFields: {
-      datos_senador: { $arrayElemAt: ["$datos_senador", 0] },
-    },
-  },
-  // 6. Lookup Titular Relacionado
-  {
-    $lookup: {
-      from: "senadores",
-      let: { my_ci: "$ci" },
+      let: { personCI: "$ci" },
       pipeline: [
         {
           $match: {
             $expr: {
-              $and: [{ $eq: ["$suplente", "$$my_ci"] }, { $ne: ["$suplente", null] }, { $ne: ["$suplente", ""] }],
+              $and: [
+                { $eq: ["$ci", "$$personCI"] },
+                { $eq: ["$active", true] },
+              ],
+            },
+          },
+        },
+        { $limit: 1 },
+      ],
+      as: "datos_senador",
+    },
+  },
+  { $addFields: { datos_senador: { $arrayElemAt: ["$datos_senador", 0] } } },
+  {
+    $lookup: {
+      from: "senadores",
+      let: { personCI: "$ci" },
+      pipeline: [
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: ["$suplente", "$$personCI"] },
+                { $eq: ["$active", true] },
+              ],
             },
           },
         },
         { $project: { ci: 1 } },
+        { $limit: 1 },
       ],
       as: "titular_relacionado",
     },
   },
-  {
-    $addFields: {
-      titular_relacionado: { $arrayElemAt: ["$titular_relacionado", 0] },
-    },
-  },
-  // 7. Proyección Final
+  { $addFields: { titular_relacionado: { $arrayElemAt: ["$titular_relacionado", 0] } } },
+
+  // 5. Proyección final: una persona, un tipo y un cargo/dependencia coherentes.
   {
     $project: {
       _id: 1,
@@ -161,179 +293,69 @@ var pipeline = [
       gender: 1,
       biometricId: 1,
       photo: 1,
-
+      tipo_funcionario: {
+        $switch: {
+          branches: [
+            { case: { $ne: ["$tipo_vinculo_vigente", null] }, then: "$tipo_vinculo_vigente" },
+            {
+              case: { $eq: [{ $type: "$datos_senador" }, "object"] },
+              then: {
+                $cond: [
+                  { $eq: [{ $type: "$titular_relacionado" }, "object"] },
+                  "SENADOR_SUPLENTE",
+                  "SENADOR_TITULAR",
+                ],
+              },
+            },
+          ],
+          default: null,
+        },
+      },
+      dependencia: {
+        $switch: {
+          branches: [
+            { case: { $eq: ["$tipo_vinculo_vigente", "FUNCIONARIO_EVENTUAL"] }, then: "$eventual_vigente.unit_data.unit" },
+            { case: { $eq: ["$tipo_vinculo_vigente", "FUNCIONARIO_PERMANENTE"] }, then: "$permanente_vigente.item_data.unit" },
+          ],
+          default: "$$REMOVE",
+        },
+      },
+      cargo: {
+        $switch: {
+          branches: [
+            { case: { $eq: ["$tipo_vinculo_vigente", "FUNCIONARIO_EVENTUAL"] }, then: "$eventual_vigente.scale_data.position" },
+            { case: { $eq: ["$tipo_vinculo_vigente", "FUNCIONARIO_PERMANENTE"] }, then: "$permanente_vigente.item_data.denomination" },
+          ],
+          default: "$$REMOVE",
+        },
+      },
       senador_data: {
         $cond: {
-          if: { $eq: [{ $type: "$datos_senador" }, "object"] },
+          if: {
+            $and: [
+              { $eq: ["$tipo_vinculo_vigente", null] },
+              { $eq: [{ $type: "$datos_senador" }, "object"] },
+            ],
+          },
           then: {
             departamento: "$datos_senador.departamento",
             sigla: "$datos_senador.sigla",
-            tipo: {
-              $switch: {
-                branches: [
-                  {
-                    case: { $and: [{ $gt: ["$titular_relacionado.ci", null] }, { $ne: ["$titular_relacionado.ci", ""] }] },
-                    then: "SUPLENTE",
-                  },
-                  {
-                    case: { $and: [{ $gt: ["$datos_senador.suplente", null] }, { $ne: ["$datos_senador.suplente", ""] }] },
-                    then: "TITULAR",
-                  },
-                  {
-                    case: { $gt: ["$datos_senador.tipo", null] },
-                    then: "$datos_senador.tipo",
-                  },
-                  {
-                    case: { $gt: ["$datos_senador.type", null] },
-                    then: "$datos_senador.type",
-                  },
-                ],
-                default: "TITULAR",
-              },
-            },
             su_suplente_ci: "$datos_senador.suplente",
-            su_titular_ci: { $ifNull: ["$datos_senador.titular", "$titular_relacionado.ci"] },
+            su_titular_ci: "$titular_relacionado.ci",
             gestion: "$datos_senador.gestion",
             active: "$datos_senador.active",
           },
           else: "$$REMOVE",
         },
       },
-
-      dependencia: {
-        $switch: {
-          branches: [
-            {
-              case: { $eq: [{ $type: "$funcionario_eventual" }, "object"] },
-              then: "$funcionario_eventual.unit_data.unit",
-            },
-            {
-              case: {
-                $and: [
-                  { $eq: [{ $type: "$funcionario_permanente" }, "object"] },
-                  { $eq: ["$funcionario_permanente.active", true] },
-                  { $eq: [{ $type: "$funcionario_permanente.disconnection" }, "missing"] },
-                ],
-              },
-              then: "$funcionario_permanente.item_data.unit",
-            },
-          ],
-          default: "$$REMOVE",
-        },
-      },
-
-      cargo: {
-        $switch: {
-          branches: [
-            {
-              case: { $eq: [{ $type: "$funcionario_eventual" }, "object"] },
-              then: "$funcionario_eventual.scale_data.position",
-            },
-            {
-              case: {
-                $and: [
-                  { $eq: [{ $type: "$funcionario_permanente" }, "object"] },
-                  { $eq: ["$funcionario_permanente.active", true] },
-                  { $eq: [{ $type: "$funcionario_permanente.disconnection" }, "missing"] },
-                ],
-              },
-              then: "$funcionario_permanente.item_data.denomination",
-            },
-          ],
-          default: "$$REMOVE",
-        },
-      },
-
-      funcionario_permanente: {
-        $cond: {
-          if: {
-            $and: [
-              { $eq: [{ $type: "$funcionario_permanente" }, "object"] },
-              { $eq: ["$funcionario_permanente.active", true] },
-              { $eq: [{ $type: "$funcionario_permanente.disconnection" }, "missing"] },
-            ],
-          },
-          then: {
-            item_data: "$funcionario_permanente.item_data",
-            active: "$funcionario_permanente.active",
-            disconnection: "$funcionario_permanente.disconnection",
-          },
-          else: "$$REMOVE",
-        },
-      },
-
-      funcionario_eventual: {
-        $cond: {
-          if: { $eq: [{ $type: "$funcionario_eventual" }, "object"] },
-          then: {
-            unit_data: "$funcionario_eventual.unit_data",
-            scale_data: "$funcionario_eventual.scale_data",
-            endDate: "$funcionario_eventual.endDate",
-          },
-          else: "$$REMOVE",
-        },
-      },
-
-      tipo_funcionario: {
-        $switch: {
-          branches: [
-            {
-              case: { $and: [{ $eq: [{ $type: "$datos_senador" }, "object"] }, { $gt: ["$titular_relacionado.ci", null] }] },
-              then: "SENADOR_SUPLENTE",
-            },
-            {
-              case: { $eq: [{ $type: "$datos_senador" }, "object"] },
-              then: "SENADOR_TITULAR",
-            },
-            {
-              case: { $eq: [{ $type: "$funcionario_eventual" }, "object"] },
-              then: "FUNCIONARIO_EVENTUAL",
-            },
-            {
-              case: {
-                $and: [
-                  { $eq: [{ $type: "$funcionario_permanente" }, "object"] },
-                  { $eq: ["$funcionario_permanente.active", true] },
-                  { $eq: [{ $type: "$funcionario_permanente.disconnection" }, "missing"] },
-                ],
-              },
-              then: "FUNCIONARIO_PERMANENTE",
-            },
-          ],
-          default: null,
-        },
-      },
     },
   },
-  // 8. Filtrar finales válidos
   {
     $match: {
-      $and: [
-        {
-          $or: [{ funcionario_permanente: { $exists: true } }, { funcionario_eventual: { $exists: true } }],
-        },
-        {
-          $nor: [
-            {
-              $and: [
-                {
-                  $or: [{ tipo_funcionario: "SENADOR_TITULAR" }, { tipo_funcionario: "SENADOR_SUPLENTE" }],
-                },
-                { senador_data: { $exists: false } },
-              ],
-            },
-          ],
-        },
-      ],
+      tipo_funcionario: { $ne: null },
     },
   },
-  // 9. Limpiar campos temporales y Salida
-  {
-    $project: { funcionario_permanente: 0, funcionario_eventual: 0 },
-  },
-  {
-    $out: "view_people_pasajes",
-  },
+  { $out: "view_people_pasajes" },
 ];
 
 db.getCollection("peoples").aggregate(pipeline);
